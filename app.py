@@ -3,16 +3,23 @@ import requests
 import pandas as pd
 import plotly.express as px
 
-# ── Config ───────────────────────────────────────────────────────────────────
-LEAGUES = {
-    "Henry scares me sometimes": 690265,
-    "Cuzzie Boys": 768435,
-}
+from fpl_store import (
+    EXCLUDED_MANAGERS,
+    SEASON_LEAGUES,
+    archived_leagues,
+    archived_seasons,
+    read_archived,
+    season_name,
+)
 
 BASE_URL = "https://fantasy.premierleague.com/api/"
 
 # ── API helpers ───────────────────────────────────────────────────────────────
-def _get(endpoint: str) -> dict:
+# `season` is None for the live API, or a season name such as "2026-27" to read
+# the snapshot saved under data/<season>/ by snapshot.py.
+def _get(endpoint: str, season: str | None = None) -> dict:
+    if season:
+        return read_archived(season, endpoint)
     url = BASE_URL + endpoint
     r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
     r.raise_for_status()
@@ -20,17 +27,17 @@ def _get(endpoint: str) -> dict:
 
 
 @st.cache_data(ttl=300)
-def get_bootstrap() -> dict:
-    return _get("bootstrap-static/")
+def get_bootstrap(season: str | None = None) -> dict:
+    return _get("bootstrap-static/", season)
 
 
 @st.cache_data(ttl=300)
-def get_league_standings(league_id: int) -> pd.DataFrame:
+def get_league_standings(league_id: int, season: str | None = None) -> pd.DataFrame:
     """Fetch all standings pages and return a single DataFrame."""
     results = []
     page = 1
     while True:
-        data = _get(f"leagues-classic/{league_id}/standings/?page_standings={page}")
+        data = _get(f"leagues-classic/{league_id}/standings/?page_standings={page}", season)
         results.extend(data["standings"]["results"])
         if not data["standings"]["has_next"]:
             break
@@ -39,26 +46,26 @@ def get_league_standings(league_id: int) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
-def get_manager_history(entry_id: int) -> pd.DataFrame:
-    data = _get(f"entry/{entry_id}/history/")
+def get_manager_history(entry_id: int, season: str | None = None) -> pd.DataFrame:
+    data = _get(f"entry/{entry_id}/history/", season)
     return pd.DataFrame(data["current"])
 
 
 @st.cache_data(ttl=300)
-def get_manager_chips(entry_id: int) -> list:
-    data = _get(f"entry/{entry_id}/history/")
+def get_manager_chips(entry_id: int, season: str | None = None) -> list:
+    data = _get(f"entry/{entry_id}/history/", season)
     return data.get("chips", [])
 
 
 @st.cache_data(ttl=300)
-def get_picks(entry_id: int, gw: int) -> list:
-    data = _get(f"entry/{entry_id}/event/{gw}/picks/")
+def get_picks(entry_id: int, gw: int, season: str | None = None) -> list:
+    data = _get(f"entry/{entry_id}/event/{gw}/picks/", season)
     return data["picks"]
 
 
 @st.cache_data(ttl=300)
-def get_manager_transfers(entry_id: int) -> pd.DataFrame:
-    data = _get(f"entry/{entry_id}/transfers/")
+def get_manager_transfers(entry_id: int, season: str | None = None) -> pd.DataFrame:
+    data = _get(f"entry/{entry_id}/transfers/", season)
     return pd.DataFrame(data) if data else pd.DataFrame()
 
 
@@ -71,27 +78,45 @@ st.set_page_config(
 
 st.title("⚽ FPL League Dashboard")
 
-# ── League selector ───────────────────────────────────────────────────────────
-selected_league_name = st.radio(
-    "League",
-    options=list(LEAGUES.keys()),
-    horizontal=True,
-)
-selected_league_id = LEAGUES[selected_league_name]
+# ── Season & league selector ──────────────────────────────────────────────────
+try:
+    live_season = season_name(get_bootstrap())
+except Exception:
+    live_season = None  # API down or between seasons: archived seasons still work
+
+seasons = sorted(set(archived_seasons()) | ({live_season} if live_season else set()), reverse=True)
+if not seasons:
+    st.error("The FPL API is unreachable and no archived seasons were found in data/.")
+    st.stop()
+
+col_season, col_league = st.columns([1, 3])
+with col_season:
+    selected_season = st.selectbox("Season", seasons, index=0)
+# The current season reads the live API; past seasons read the archive in data/.
+source = None if selected_season == live_season else selected_season
+
+leagues = SEASON_LEAGUES.get(selected_season) or archived_leagues(selected_season)
+if not leagues:
+    st.warning(f"No leagues configured or archived for {selected_season}.")
+    st.stop()
+with col_league:
+    selected_league_name = st.radio("League", options=list(leagues.keys()), horizontal=True)
+selected_league_id = leagues[selected_league_name]
+if source:
+    st.caption(f"Showing the {selected_season} snapshot saved in data/{selected_season}/")
 
 st.divider()
 
 # ── Load core data ────────────────────────────────────────────────────────────
 with st.spinner("Loading league data…"):
     try:
-        bootstrap = get_bootstrap()
-        standings_df = get_league_standings(selected_league_id)
+        bootstrap = get_bootstrap(source)
+        standings_df = get_league_standings(selected_league_id, source)
     except Exception as e:
         st.error(f"Failed to load data: {e}")
         st.stop()
 
 # Remove managers who can no longer access their account
-EXCLUDED_MANAGERS = {"poojstar"}
 standings_df = standings_df[~standings_df["player_name"].str.lower().isin(EXCLUDED_MANAGERS)]
 
 # Players lookup table
@@ -171,7 +196,7 @@ with st.spinner("Loading transfer activity…"):
     transfer_rows = []
     for _, row in standings_df.iterrows():
         try:
-            transfers = get_manager_transfers(int(row["entry"]))
+            transfers = get_manager_transfers(int(row["entry"]), source)
             if not transfers.empty and "event" in transfers.columns:
                 gw_transfers = transfers[transfers["event"] == current_gw].copy()
                 if not gw_transfers.empty:
@@ -204,7 +229,7 @@ with st.spinner("Loading captain selections…"):
     captain_rows = []
     for _, row in standings_df.iterrows():
         try:
-            picks = get_picks(int(row["entry"]), current_gw)
+            picks = get_picks(int(row["entry"]), current_gw, source)
             for pick in picks:
                 if pick["is_captain"]:
                     captain_name = player_id_to_name.get(pick["element"], "Unknown")
@@ -242,12 +267,12 @@ with st.spinner("Fetching GW history for all managers…"):
     chip_label_map = {"wildcard": "WC", "bboost": "BB", "freehit": "FH", "3xc": "TC"}
     for _, row in standings_df.iterrows():
         try:
-            hist = get_manager_history(int(row["entry"]))
+            hist = get_manager_history(int(row["entry"]), source)
             hist = hist.copy()
             hist["Manager"] = row["player_name"]
             hist["Team"] = row["entry_name"]
             history_rows.append(hist)
-            for chip in get_manager_chips(int(row["entry"])):
+            for chip in get_manager_chips(int(row["entry"]), source):
                 label = chip_label_map.get(chip["name"])
                 if label:
                     chip_rows.append({"Team": row["entry_name"], "event": chip["event"], "chip": label})
@@ -409,7 +434,7 @@ gw_select = st.number_input("Gameweek", min_value=1, max_value=38, value=current
 
 with st.spinner(f"Loading GW{gw_select} picks…"):
     try:
-        picks_data = _get(f"entry/{int(manager_map[selected_manager])}/event/{int(gw_select)}/picks/")
+        picks_data = _get(f"entry/{int(manager_map[selected_manager])}/event/{int(gw_select)}/picks/", source)
         picks_raw = picks_data["picks"]
         entry_hist = picks_data.get("entry_history", {})
         squad_value = entry_hist.get("value", 0) / 10
@@ -463,7 +488,7 @@ with st.spinner("Loading squad data for all managers…"):
     template_counts: dict[int, int] = {}
     for _, row in standings_df.iterrows():
         try:
-            picks = get_picks(int(row["entry"]), current_gw)
+            picks = get_picks(int(row["entry"]), current_gw, source)
             for pick in picks:
                 pid = pick["element"]
                 template_counts[pid] = template_counts.get(pid, 0) + 1
